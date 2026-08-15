@@ -203,8 +203,9 @@ impl YoutubeVideo {
         use diesel::RunQueryDsl;
         use player;
 
-        let mut videos: Vec<NewVideo> = Vec::new();
-        let id_list = video_id.join(",");
+        use std::collections::HashSet;
+
+        const MAX_CONCURRENT_VIDEOS_PER_USER: usize = 20;
 
         let room = Room::find(conn, room_id);
 
@@ -213,6 +214,45 @@ impl YoutubeVideo {
         }
 
         let room = room.unwrap();
+
+        let mut seen_ids: HashSet<String> = HashSet::new();
+        let mut unique_ids: Vec<String> = Vec::new();
+
+        for id in video_id {
+            if seen_ids.insert(id.clone()) {
+                unique_ids.push(id.clone());
+            }
+        }
+
+        if unique_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let existing = videos::table
+            .filter(videos::room_id.eq(room.id))
+            .filter(videos::played.eq(false))
+            .load::<Video>(conn);
+
+        let existing_ids: HashSet<String> = match existing {
+            Ok(existing) => existing.into_iter().map(|v| v.video_id).collect(),
+            Err(e) => {
+                println!("Error while fetching existing videos: {}", e);
+                return Err(Failure(Status::InternalServerError));
+            }
+        };
+
+        unique_ids.retain(|id| !existing_ids.contains(id));
+
+        if unique_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        if unique_ids.len() > MAX_CONCURRENT_VIDEOS_PER_USER {
+            return Err(Failure(Status::BadRequest));
+        }
+
+        let mut new_videos: Vec<NewVideo> = Vec::new();
+        let id_list = unique_ids.join(",");
 
         let url = format!(
             "{}/videos?id={}&part=id,snippet,contentDetails&key={}",
@@ -243,11 +283,11 @@ impl YoutubeVideo {
                 added_on: SystemTime::now(),
             };
 
-            videos.push(new_video);
+            new_videos.push(new_video);
         }
 
         let result = diesel::insert_into(videos::table)
-            .values(&videos)
+            .values(&new_videos)
             .get_results(conn);
 
         match result {
